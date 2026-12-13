@@ -6897,6 +6897,33 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
         heap_props.CreationNodeMask = 0;
         heap_props.VisibleNodeMask = 0;
 
+        /* DXVK and vkd3d may already be using the same VkDevice. Only the
+         * local bridge understands these handles; otherwise use normal import. */
+        HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+        typedef HRESULT (WINAPI *open_local_fn)(ID3D12Device *, HANDLE, ID3D12Resource **);
+        open_local_fn open_local = d3d11 ? (open_local_fn)(void *)GetProcAddress(d3d11,
+                "DXVKOpenLocalTexture12") : NULL;
+        if (open_local && object)
+        {
+            ID3D12Resource *local = NULL;
+            hr = open_local((ID3D12Device *)iface, handle, &local);
+            if (hr == S_OK)
+            {
+                /* The producer does the initial transition to GENERAL. A second
+                 * UNDEFINED transition here would discard the first video frame. */
+                resource = impl_from_ID3D12Resource(local);
+                vkd3d_atomic_uint32_exchange_explicit(&resource->initial_layout_transition,
+                        0, vkd3d_memory_order_relaxed);
+                *object = local;
+                return S_OK;
+            }
+            if (FAILED(hr))
+            {
+                *object = NULL;
+                return hr;
+            }
+        }
+
         if (SUCCEEDED(hr = d3d12_device_open_resource_descriptor(device, handle, &desc)))
         {
             if (FAILED(hr = d3d12_resource_create_committed(device, &desc, &heap_props,
